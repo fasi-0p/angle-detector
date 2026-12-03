@@ -334,19 +334,7 @@ def run_face_direction_detector():
                     prediction_history
                 ).most_common(1)[0][0]
 
-                # Get corresponding screen position
-                screen_position = classification2pos[
-                    final_prediction
-                ]
-
-                print(
-                    f"\rRAW YAW: {raw[1]:7.2f} | "
-                    f"MEDIAN: {median_angles[1]:7.2f} | "
-                    f"SMOOTH: {yaw:7.2f} | "
-                    f"SCREEN: {final_prediction:18}",
-                    end="",
-                    flush=True
-                )
+                yield final_prediction
 
                 color = COLORS[final_prediction]
 
