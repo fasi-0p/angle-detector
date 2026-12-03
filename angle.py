@@ -1,0 +1,357 @@
+
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+from collections import deque, Counter
+
+# ---------------- CONFIGURATION ----------------
+TARGET_FPS = 20
+FRAME_INTERVAL = 1.0 / TARGET_FPS
+CAMERA_ID = 0
+
+MEDIAN_WINDOW = 5
+MIN_CUTOFF = 0.7
+BETA = 0.04
+DERIVATIVE_CUTOFF = 1.0
+
+VOTE_WINDOW = 5
+
+LANDMARK_IDS = [1, 152, 33, 263, 61, 291]
+
+FACE_3D = np.array([
+    (0, 0, 0),
+    (0, -330, -65),
+    (-225, 170, -135),
+    (225, 170, -135),
+    (-150, -150, -125),
+    (150, -150, -125)
+], dtype=np.float64)
+
+RANGES = {
+    "SECONDARY LEFT": (-180, -54),
+    "SECONDARY RIGHT": (-56, -34),
+    "PRIMARY": (-35, -18)
+}
+
+CENTRES = {
+    label: (low + high) / 2
+    for label, (low, high) in RANGES.items()
+}
+
+COLORS = {
+    "SECONDARY LEFT": (0, 0, 255),
+    "SECONDARY RIGHT": (0, 255, 255),
+    "PRIMARY": (255, 0, 0),
+    "UNKNOWN": (0, 165, 255)
+}
+
+# ------------------------------------------------
+
+
+def angle_difference(a, b):
+    return (a - b + 180) % 360 - 180
+
+
+def alpha(cutoff, dt):
+    tau = 1.0 / (2.0 * np.pi * cutoff)
+    return 1.0 / (1.0 + tau / dt)
+
+
+# ---------------- ONE EURO FILTER ----------------
+
+class OneEuroFilter:
+
+    def __init__(self):
+        self.previous_raw = None
+        self.previous_filtered = None
+        self.previous_derivative = 0.0
+        self.previous_time = None
+
+    def update(self, value, timestamp):
+
+        if self.previous_filtered is None:
+            self.previous_raw = value
+            self.previous_filtered = value
+            self.previous_time = timestamp
+            return value
+
+        dt = max(timestamp - self.previous_time, 0.001)
+
+        # Calculate angular velocity
+        derivative = angle_difference(
+            value, self.previous_raw
+        ) / dt
+
+        # Smooth derivative
+        derivative_alpha = alpha(
+            DERIVATIVE_CUTOFF, dt
+        )
+
+        filtered_derivative = (
+            derivative_alpha * derivative
+            + (1 - derivative_alpha) * self.previous_derivative
+        )
+
+        # Adaptive cutoff
+        cutoff = (
+            MIN_CUTOFF
+            + BETA * abs(filtered_derivative)
+        )
+
+        # Smooth based on movement speed
+        smoothing_alpha = alpha(cutoff, dt)
+
+        difference = angle_difference(
+            value, self.previous_filtered
+        )
+
+        filtered_value = (
+            self.previous_filtered
+            + smoothing_alpha * difference
+        )
+
+        # Normalize angle
+        filtered_value = (
+            filtered_value + 180
+        ) % 360 - 180
+
+        self.previous_raw = value
+        self.previous_filtered = filtered_value
+        self.previous_derivative = filtered_derivative
+        self.previous_time = timestamp
+
+        return filtered_value
+
+
+# ---------------- MEDIAN FILTER ----------------
+
+def circular_median(values):
+
+    values = np.array(values)
+    reference = values[-1]
+
+    differences = angle_difference(
+        values, reference
+    )
+
+    return (
+        reference + np.median(differences, axis=0)
+    )
+
+
+# ---------------- CLASSIFICATION ----------------
+
+def classify_yaw(yaw):
+
+    matching = [
+        label
+        for label, (low, high) in RANGES.items()
+        if low <= yaw <= high
+    ]
+
+    if not matching:
+        return "UNKNOWN"
+
+    return min(
+        matching,
+        key=lambda label: abs(yaw - CENTRES[label])
+    )
+
+
+# ---------------- MEDIAPIPE ----------------
+
+mp_face_mesh = mp.solutions.face_mesh
+
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.7,
+    min_tracking_confidence=0.7
+)
+
+cap = cv2.VideoCapture(CAMERA_ID)
+
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+history = deque(maxlen=MEDIAN_WINDOW)
+prediction_history = deque(maxlen=VOTE_WINDOW)
+
+filters = [
+    OneEuroFilter(),
+    OneEuroFilter(),
+    OneEuroFilter()
+]
+
+
+# ---------------- FACE ANGLES ----------------
+
+def get_angles(frame):
+
+    h, w = frame.shape[:2]
+
+    rgb = cv2.cvtColor(
+        frame, cv2.COLOR_BGR2RGB
+    )
+
+    results = face_mesh.process(rgb)
+
+    if not results.multi_face_landmarks:
+        return None
+
+    face = results.multi_face_landmarks[0]
+
+    points_2d = np.array([
+        (face.landmark[i].x * w,
+         face.landmark[i].y * h)
+        for i in LANDMARK_IDS
+    ], dtype=np.float64)
+
+    focal = w
+    center = (w / 2, h / 2)
+
+    camera_matrix = np.array([
+        [focal, 0, center[0]],
+        [0, focal, center[1]],
+        [0, 0, 1]
+    ], dtype=np.float64)
+
+    success, rvec, tvec = cv2.solvePnP(
+        FACE_3D,
+        points_2d,
+        camera_matrix,
+        np.zeros((4, 1)),
+        flags=cv2.SOLVEPNP_ITERATIVE
+    )
+
+    if not success:
+        return None
+
+    rotation_matrix, _ = cv2.Rodrigues(rvec)
+
+    angles = cv2.RQDecomp3x3(rotation_matrix)[0]
+
+    return np.array(angles, dtype=np.float64)
+
+
+# ---------------- MAIN LOOP ----------------
+last_frame_time=0
+while True:
+    if time.time()-last_frame_time<FRAME_INTERVAL:
+        continue
+    last_frame_time=time.time()
+
+    ret, frame = cap.read()
+
+    if not ret:
+        break
+
+    raw = get_angles(frame)
+
+    if raw is not None:
+
+        timestamp = time.perf_counter()
+
+        # Stage 1: Median filtering
+        history.append(raw)
+
+        median_angles = circular_median(
+            np.array(history)
+        )
+
+        # Stage 2: Adaptive One Euro filtering
+        stable_angles = np.array([
+            filters[i].update(
+                median_angles[i], timestamp
+            )
+            for i in range(3)
+        ])
+
+        pitch, yaw, roll = stable_angles
+
+        # Stage 3: Classification
+        prediction = classify_yaw(yaw)
+
+        prediction_history.append(prediction)
+
+        final_prediction = Counter(
+            prediction_history
+        ).most_common(1)[0][0]
+
+        # Console output
+        print(
+            f"\rRAW YAW: {raw[1]:7.2f} | "
+            f"MEDIAN: {median_angles[1]:7.2f} | "
+            f"SMOOTH: {yaw:7.2f} | "
+            f"SCREEN: {final_prediction:18}",
+            end="",
+            flush=True
+        )
+
+        # Display
+        color = COLORS[final_prediction]
+
+        cv2.putText(
+            frame,
+            final_prediction,
+            (20, 45),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            color,
+            2
+        )
+
+        cv2.putText(
+            frame,
+            f"Yaw: {yaw:.2f}",
+            (20, 90),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            frame,
+            f"Pitch: {pitch:.2f}",
+            (20, 125),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            frame,
+            f"Roll: {roll:.2f}",
+            (20, 160),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+    else:
+
+        cv2.putText(
+            frame,
+            "FACE NOT DETECTED",
+            (20, 45),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 0, 255),
+            2
+        )
+
+    cv2.imshow("Face Direction Detector", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+
+print("\nStopping...")
+
+cap.release()
+face_mesh.close()
+cv2.destroyAllWindows()
