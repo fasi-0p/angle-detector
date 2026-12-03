@@ -41,3 +41,5 @@ pos2hwnd={}
 for window in get_windows():
     # print(window)
     pos2hwnd[(window['position'][0], window['position'][1])]=window['hwnd']
+
+# print(pos2hwnd)

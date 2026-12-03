@@ -416,3 +416,9 @@ print("\nStopping...")
 cap.release()
 face_mesh.close()
 cv2.destroyAllWindows()
+
+classification2pos={
+    'SECONDARY LEFT':(-7, 0),
+    'SECONDARY RIGHT':(953, 0),
+    'PRIMARY':(1913, -7)
+}
