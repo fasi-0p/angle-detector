@@ -1,6 +1,7 @@
 from windowsGetter import get_windows, pos2hwnd
 from angle import run_face_direction_detector
 from windowActivator import activate_window
+from mediaController import toggle_playback, focus_based_playback
 
 classification2pos = {
     'SECONDARY LEFT': (-7, 0),
@@ -20,10 +21,16 @@ def orchestrator():
 
         if screen != last_screen:
 
-            position = classification2pos[screen]
-            hwnd = pos2hwnd[position]
-
+            hwnd = pos2hwnd[classification2pos[screen]]
             activate_window(hwnd)
+
+            if screen == 'SECONDARY RIGHT':
+                toggle_playback(hwnd)
+
+            if screen == 'PRIMARY':
+                focus_based_playback(hwnd, True)
+            elif last_screen == 'PRIMARY':
+                focus_based_playback(pos2hwnd[classification2pos['PRIMARY']], False)
 
             last_screen = screen
 
