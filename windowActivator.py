@@ -1,37 +1,41 @@
 import win32gui
-import win32process
 import win32con
+import win32api
+import win32process
 
-def get_windows():
-    windows = []
+def activate_window(hwnd):
+    if not win32gui.IsWindow(hwnd):
+        print("Invalid HWND")
+        return False
 
-    def callback(hwnd, _):
-        if not win32gui.IsWindowVisible(hwnd):
-            return
+    # Restore minimized window
+    # win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
 
-        title = win32gui.GetWindowText(hwnd)
+    # Get current and target thread IDs
+    current_thread = win32api.GetCurrentThreadId()
+    target_thread, _ = win32process.GetWindowThreadProcessId(hwnd)
 
-        if not title.strip():
-            return
+    foreground = win32gui.GetForegroundWindow()
 
-        rect = win32gui.GetWindowRect(hwnd)
-        x1, y1, x2, y2 = rect
+    if foreground:
+        foreground_thread, _ = win32process.GetWindowThreadProcessId(foreground)
 
-        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        # Temporarily attach input threads
+        win32process.AttachThreadInput(
+            current_thread,
+            foreground_thread,
+            True
+        )
 
-        windows.append({
-            "hwnd": hwnd,
-            "title": title,
-            "pid": pid,
-            "position": (x1, y1),
-            "size": (x2 - x1, y2 - y1),
-            "foreground": hwnd == win32gui.GetForegroundWindow(),
-            "minimized": win32gui.IsIconic(hwnd),
-            "maximized": win32gui.IsZoomed(hwnd),
-            "cloaked": win32gui.IsWindowVisible(hwnd) and False
-        })
+    try:
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    finally:
+        if foreground:
+            win32process.AttachThreadInput(
+                current_thread,
+                foreground_thread,
+                False
+            )
 
-    win32gui.EnumWindows(callback, None)
-
-    return windows
-
+    return win32gui.GetForegroundWindow() == hwnd

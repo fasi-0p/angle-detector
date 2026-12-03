@@ -333,6 +333,7 @@ while True:
         prediction = classify_face(
             yaw, landmarks
         )
+        
 
         prediction_history.append(prediction)
 
