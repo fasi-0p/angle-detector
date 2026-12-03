@@ -6,6 +6,7 @@ import time
 from collections import deque, Counter
 
 # ---------------- CONFIGURATION ----------------
+
 TARGET_FPS = 20
 FRAME_INTERVAL = 1.0 / TARGET_FPS
 CAMERA_ID = 0
@@ -16,6 +17,9 @@ BETA = 0.04
 DERIVATIVE_CUTOFF = 1.0
 
 VOTE_WINDOW = 5
+
+# Threshold for detecting the near-side cheek using Z depth
+CHEEK_DEPTH_THRESHOLD = 0.015
 
 LANDMARK_IDS = [1, 152, 33, 263, 61, 291]
 
@@ -28,8 +32,8 @@ FACE_3D = np.array([
     (150, -150, -125)
 ], dtype=np.float64)
 
+# Secondary Left is no longer included here
 RANGES = {
-    "SECONDARY LEFT": (-180, -54),
     "SECONDARY RIGHT": (-56, -34),
     "PRIMARY": (-35, -18)
 }
@@ -45,6 +49,21 @@ COLORS = {
     "PRIMARY": (255, 0, 0),
     "UNKNOWN": (0, 165, 255)
 }
+
+# MediaPipe cheek landmark groups.
+# These are mirrored sides of the face.
+# 454-side corresponds approximately to the subject's left
+# when facing the camera.
+
+SUBJECT_LEFT_CHEEK = [
+    454, 323, 361, 288, 397,
+    365, 379, 378, 400, 377, 425, 280, 347, 426, 436, 422
+]
+
+SUBJECT_RIGHT_CHEEK = [
+    234, 93, 132, 58, 172,
+    136, 150, 149, 176, 148
+]
 
 # ------------------------------------------------
 
@@ -78,12 +97,10 @@ class OneEuroFilter:
 
         dt = max(timestamp - self.previous_time, 0.001)
 
-        # Calculate angular velocity
         derivative = angle_difference(
             value, self.previous_raw
         ) / dt
 
-        # Smooth derivative
         derivative_alpha = alpha(
             DERIVATIVE_CUTOFF, dt
         )
@@ -93,13 +110,11 @@ class OneEuroFilter:
             + (1 - derivative_alpha) * self.previous_derivative
         )
 
-        # Adaptive cutoff
         cutoff = (
             MIN_CUTOFF
             + BETA * abs(filtered_derivative)
         )
 
-        # Smooth based on movement speed
         smoothing_alpha = alpha(cutoff, dt)
 
         difference = angle_difference(
@@ -111,7 +126,6 @@ class OneEuroFilter:
             + smoothing_alpha * difference
         )
 
-        # Normalize angle
         filtered_value = (
             filtered_value + 180
         ) % 360 - 180
@@ -140,6 +154,30 @@ def circular_median(values):
     )
 
 
+# ---------------- CHEEK DETECTION ----------------
+
+def detect_secondary_left(landmarks):
+
+    left_depth = np.median([
+        landmarks[i].z
+        for i in SUBJECT_LEFT_CHEEK
+    ])
+
+    right_depth = np.median([
+        landmarks[i].z
+        for i in SUBJECT_RIGHT_CHEEK
+    ])
+
+    depth_difference = right_depth - left_depth
+
+    # Subject's left cheek must be closer to the camera
+    is_left_visible = (
+        depth_difference > CHEEK_DEPTH_THRESHOLD
+    )
+
+    return is_left_visible, left_depth, right_depth
+
+
 # ---------------- CLASSIFICATION ----------------
 
 def classify_yaw(yaw):
@@ -151,12 +189,26 @@ def classify_yaw(yaw):
     ]
 
     if not matching:
-        return "UNKNOWN"
+        return "SECONDARY LEFT"
 
     return min(
         matching,
         key=lambda label: abs(yaw - CENTRES[label])
     )
+
+
+def classify_face(yaw, landmarks):
+
+    # Stage 1: Check left cheek visibility
+    left_visible, left_depth, right_depth = (
+        detect_secondary_left(landmarks)
+    )
+
+    if left_visible:
+        return "SECONDARY LEFT"
+
+    # Stage 2: Use yaw ranges for remaining classes
+    return classify_yaw(yaw)
 
 
 # ---------------- MEDIAPIPE ----------------
@@ -198,7 +250,7 @@ def get_angles(frame):
     results = face_mesh.process(rgb)
 
     if not results.multi_face_landmarks:
-        return None
+        return None, None
 
     face = results.multi_face_landmarks[0]
 
@@ -226,28 +278,35 @@ def get_angles(frame):
     )
 
     if not success:
-        return None
+        return None, None
 
     rotation_matrix, _ = cv2.Rodrigues(rvec)
 
     angles = cv2.RQDecomp3x3(rotation_matrix)[0]
 
-    return np.array(angles, dtype=np.float64)
+    return (
+        np.array(angles, dtype=np.float64),
+        face.landmark
+    )
 
 
 # ---------------- MAIN LOOP ----------------
-last_frame_time=0
+
+last_frame_time = 0
+
 while True:
-    if time.time()-last_frame_time<FRAME_INTERVAL:
+
+    if time.time() - last_frame_time < FRAME_INTERVAL:
         continue
-    last_frame_time=time.time()
+
+    last_frame_time = time.time()
 
     ret, frame = cap.read()
 
     if not ret:
         break
 
-    raw = get_angles(frame)
+    raw, landmarks = get_angles(frame)
 
     if raw is not None:
 
@@ -270,8 +329,10 @@ while True:
 
         pitch, yaw, roll = stable_angles
 
-        # Stage 3: Classification
-        prediction = classify_yaw(yaw)
+        # Stage 3: Landmark + yaw classification
+        prediction = classify_face(
+            yaw, landmarks
+        )
 
         prediction_history.append(prediction)
 
